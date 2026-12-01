@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collection-filtered search no longer comes back empty when the requested
+  collections are outside the global nearest neighbours: with a filter,
+  `searchVec` asks sqlite-vec for the whole index (up to k = 4096) instead of
+  `limit × 3`, and `query` with several `-c` filters applies them in SQL rather
+  than to a global top-20. A Russian query over English wiki pages returned
+  nothing because a large Russian collection filled the global top-k.
+
 ### Added
 
 - Remote embedding, reranking, and query expansion via OpenAI-compatible API

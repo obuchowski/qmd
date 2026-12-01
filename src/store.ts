@@ -1214,8 +1214,8 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionName?: string) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[]) => Promise<SearchResult[]>;
+  searchFTS: (query: string, limit?: number, collectionName?: CollectionFilter) => SearchResult[];
+  searchVec: (query: string, model: string, limit?: number, collectionName?: CollectionFilter, session?: ILLMSession, precomputedEmbedding?: number[]) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string, intent?: string) => Promise<ExpandedQuery[]>;
@@ -1898,8 +1898,8 @@ export function createStore(dbPath?: string): Store {
     toVirtualPath: (absolutePath: string) => toVirtualPath(db, absolutePath),
 
     // Search
-    searchFTS: (query: string, limit?: number, collectionName?: string) => searchFTS(db, query, limit, collectionName),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[]) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, store.llm),
+    searchFTS: (query: string, limit?: number, collectionName?: CollectionFilter) => searchFTS(db, query, limit, collectionName),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: CollectionFilter, session?: ILLMSession, precomputedEmbedding?: number[]) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, store.llm),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string, intent?: string) => expandQuery(query, model ?? store.llm?.expandModelName ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, intent, store.llm),
@@ -3497,9 +3497,25 @@ export function validateLexQuery(query: string): string | null {
   return null;
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string): SearchResult[] {
+/** One collection name, several (OR match), or undefined for all collections. */
+export type CollectionFilter = string | readonly string[] | undefined;
+
+function collectionFilterNames(filter: CollectionFilter): string[] {
+  if (filter === undefined) return [];
+  return (typeof filter === "string" ? [filter] : [...filter]).filter(Boolean).map(String);
+}
+
+function collectionFilterSql(names: string[]): string {
+  return names.length === 0 ? "" : ` AND d.collection IN (${names.map(() => "?").join(",")})`;
+}
+
+// sqlite-vec rejects a larger k.
+const VEC_MAX_K = 4096;
+
+export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: CollectionFilter): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
+  const collectionNames = collectionFilterNames(collectionName);
 
   // Use a CTE to force FTS5 to run first, then filter by collection.
   // Without the CTE, SQLite's query planner combines FTS5 MATCH with the
@@ -3511,7 +3527,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // When filtering by collection, fetch extra candidates from the FTS index
   // since some will be filtered out. Without a collection filter we can
   // fetch exactly the requested limit.
-  const ftsLimit = collectionName ? limit * 10 : limit;
+  const ftsLimit = collectionNames.length > 0 ? limit * 10 : limit;
 
   let sql = `
     WITH fts_matches AS (
@@ -3534,10 +3550,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
     WHERE d.active = 1
   `;
 
-  if (collectionName) {
-    sql += ` AND d.collection = ?`;
-    params.push(String(collectionName));
-  }
+  sql += collectionFilterSql(collectionNames);
+  params.push(...collectionNames);
 
   // bm25 lower is better; sort ascending.
   sql += ` ORDER BY fm.bm25_score ASC LIMIT ?`;
@@ -3572,9 +3586,10 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
 // Vector Search
 // =============================================================================
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[], llmOverride?: LLM): Promise<SearchResult[]> {
+export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: CollectionFilter, session?: ILLMSession, precomputedEmbedding?: number[], llmOverride?: LLM): Promise<SearchResult[]> {
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return [];
+  const collectionNames = collectionFilterNames(collectionName);
 
   const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llmOverride);
   if (!embedding) return [];
@@ -3585,11 +3600,28 @@ export async function searchVec(db: Database, query: string, model: string, limi
   // See: https://github.com/tobi/qmd/pull/23
 
   // Step 1: Get vector matches from sqlite-vec (no JOINs allowed)
+  // The collection filter is applied after the k-nearest search. With a filter,
+  // a global top-k is dominated by the largest collection: a query in one
+  // language finds only chunks in that language elsewhere and returns nothing
+  // for the requested collections. vec0 scans every row anyway, so ask for the
+  // filtered collections' full chunk count instead.
+  let k = limit * 3;
+  if (collectionNames.length > 0) {
+    const row = db.prepare(`
+      SELECT count(*) AS n FROM content_vectors cv
+      JOIN documents d ON d.hash = cv.hash AND d.active = 1
+      WHERE 1 = 1${collectionFilterSql(collectionNames)}
+    `).get(...collectionNames) as { n: number } | undefined;
+    const scoped = row?.n ?? 0;
+    if (scoped === 0) return [];
+    const total = (db.prepare(`SELECT count(*) AS n FROM content_vectors`).get() as { n: number }).n;
+    k = Math.min(VEC_MAX_K, Math.max(k, total));
+  }
   const vecResults = db.prepare(`
     SELECT hash_seq, distance
     FROM vectors_vec
     WHERE embedding MATCH ? AND k = ?
-  `).all(new Float32Array(embedding), limit * 3) as { hash_seq: string; distance: number }[];
+  `).all(new Float32Array(embedding), k) as { hash_seq: string; distance: number }[];
 
   if (vecResults.length === 0) return [];
 
@@ -3613,12 +3645,8 @@ export async function searchVec(db: Database, query: string, model: string, limi
     JOIN content ON content.hash = d.hash
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
   `;
-  const params: string[] = [...hashSeqs];
-
-  if (collectionName) {
-    docSql += ` AND d.collection = ?`;
-    params.push(collectionName);
-  }
+  const params: string[] = [...hashSeqs, ...collectionNames];
+  docSql += collectionFilterSql(collectionNames);
 
   const docRows = withLazyContentVectorMigration(db, () => db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
@@ -4576,7 +4604,7 @@ export interface SearchHooks {
 }
 
 export interface HybridQueryOptions {
-  collection?: string;
+  collection?: CollectionFilter;  // one name or several (OR match)
   limit?: number;           // default 10
   minScore?: number;        // default 0
   candidateLimit?: number;  // default RERANK_CANDIDATE_LIMIT

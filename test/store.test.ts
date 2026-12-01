@@ -3028,6 +3028,36 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
     await cleanupTestDb(store);
   });
 
+  test("searchVec finds a filtered collection whose chunks are outside the global top-k", async () => {
+    const store = await createTestStore();
+    const big = await createTestCollection({ name: "big", pwd: "/test/big" });
+    const small = await createTestCollection({ name: "small", pwd: "/test/small" });
+    store.ensureVecTable(768);
+    const now = new Date().toISOString();
+    const near = Array(768).fill(0).map((_, i) => (i === 0 ? 1 : 0));
+    const far = Array(768).fill(0).map((_, i) => (i === 1 ? 1 : 0));
+    const add = async (collection: string, name: string, embedding: number[]) => {
+      const hash = `${name}hash`;
+      await insertTestDocument(store.db, collection, { name, hash, body: `Body of ${name}` });
+      store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, 'test', ?)`).run(hash, now);
+      store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash}_0`, new Float32Array(embedding));
+    };
+    for (let i = 0; i < 30; i++) await add(big, `big${i}`, near);
+    await add(small, "small0", far);
+
+    // limit 2 asks sqlite-vec for k=6 without a filter: all thirty "big" chunks are closer.
+    const single = await store.searchVec("q", "embeddinggemma", 2, small, undefined, near);
+    expect(single.map(r => r.collectionName)).toEqual([small]);
+
+    const several = await store.searchVec("q", "embeddinggemma", 2, [small, "missing"], undefined, near);
+    expect(several.map(r => r.collectionName)).toEqual([small]);
+
+    const ftsBoth = store.searchFTS("Body", 50, [big, small]);
+    expect(new Set(ftsBoth.map(r => r.collectionName))).toEqual(new Set([big, small]));
+
+    await cleanupTestDb(store);
+  });
+
   // Regression test for https://github.com/tobi/qmd/pull/23
   // sqlite-vec virtual tables hang when combined with JOINs in the same query.
   // The fix uses a two-step approach: vector query first, then separate JOINs.
